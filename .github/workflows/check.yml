@@ -1,0 +1,60 @@
+# Every change to the index must leave files clients can read, keep lines
+# append-only (only `yanked` may change), and never remove a package file.
+# The sync bot runs the same check before it pushes.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  TARO_REV: TARO_REV_PENDING
+  RUST_TOOLCHAIN: nightly-2026-07-27
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Restore the sync bot
+        id: bot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/taro-index-sync
+          key: taro-index-sync-${{ env.TARO_REV }}-${{ env.RUST_TOOLCHAIN }}
+
+      - name: Build the sync bot
+        if: steps.bot.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          cargo +"$RUST_TOOLCHAIN" install --locked \
+            --git https://github.com/Mantton/Taro --rev "$TARO_REV" \
+            taro-package --bin taro-index-sync
+
+      - name: Check the index
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            base="$PR_BASE"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            taro-index-sync check --index . --base "$base"
+          else
+            taro-index-sync check --index .
+          fi
+
+      - name: Test the drain script
+        run: python3 -m unittest discover -s .github/scripts

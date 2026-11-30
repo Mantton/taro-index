@@ -1,0 +1,53 @@
+# Indexes package releases. Opening a `sync: github.com/<owner>/<repo>` issue
+# (what `taro publish` does) runs a drain of every open sync issue; see
+# .github/scripts/drain.py. Runs never overlap, and a newer queued run may
+# replace a pending one: correctness comes from draining, not run order.
+name: Sync
+
+on:
+  issues:
+    types: [opened, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+env:
+  # The Taro commit whose `taro-index-sync` this index runs.
+  TARO_REV: TARO_REV_PENDING
+  RUST_TOOLCHAIN: nightly-2026-07-27
+
+jobs:
+  drain:
+    # Issue text is untrusted: only this prefix check reads it here. The drain
+    # script matches titles against a strict pattern.
+    if: github.event_name != 'issues' || startsWith(github.event.issue.title, 'sync:')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore the sync bot
+        id: bot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/taro-index-sync
+          key: taro-index-sync-${{ env.TARO_REV }}-${{ env.RUST_TOOLCHAIN }}
+
+      - name: Build the sync bot
+        if: steps.bot.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          cargo +"$RUST_TOOLCHAIN" install --locked \
+            --git https://github.com/Mantton/Taro --rev "$TARO_REV" \
+            taro-package --bin taro-index-sync
+
+      - name: Drain sync issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/drain.py
