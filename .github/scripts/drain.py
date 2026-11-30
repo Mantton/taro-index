@@ -149,22 +149,33 @@ class GitHub:
         the commit it peels to, or None when it points at anything else."""
         if not repo.node_id:
             raise Transient("GitHub did not give the repository's node ID")
-        start = clock()
+        deadline = clock() + TAGS_TIME
+        slow = Transient(f"listing the tags took longer than {TAGS_TIME} seconds")
         tags: dict[str, str | None] = {}
         cursor = None
+        seen: set[str] = set()
         for _ in range(MAX_TAG_PAGES):
-            if clock() - start > TAGS_TIME:
-                raise Transient(f"listing the tags took longer than {TAGS_TIME} seconds")
+            left = deadline - clock()
+            if left <= 0:
+                raise slow
             args = ["gh", "api", "graphql", "-f", f"query={TAGS_QUERY}",
                     "-f", f"id={repo.node_id}"]
             if cursor:
                 args += ["-f", f"endCursor={cursor}"]
-            done = run(args, check=False, timeout=GH_TIMEOUT)
+            try:
+                done = run(args, check=False, timeout=min(GH_TIMEOUT, left))
+            except subprocess.TimeoutExpired as error:
+                raise slow from error
             if done.returncode != 0:
                 raise failed(done, "the tag listing")
+            if clock() > deadline:
+                raise slow
             cursor = tag_page(json.loads(done.stdout), repo.id, tags)
-            if not cursor:
+            if cursor is None:
                 return tags
+            if cursor in seen:
+                raise Transient("GitHub's tag listing repeated a page")
+            seen.add(cursor)
         raise Rejected(f"the repository has more than {MAX_TAG_PAGES * 100} tags; "
                        "delete tags that are not releases and request another sync")
 
@@ -232,12 +243,18 @@ class GitHub:
             raise Transient("pushing the index failed: " + push.stderr.strip()[:500])
 
     def comment(self, number: int, body: str) -> None:
-        run(["gh", "issue", "comment", str(number), "--repo", self.repository, "--body", body])
+        self.write(["gh", "issue", "comment", str(number), "--repo", self.repository,
+                    "--body", body], f"issue #{number}")
 
     def close(self, number: int, body: str, completed: bool) -> None:
         reason = "completed" if completed else "not planned"
-        run(["gh", "issue", "close", str(number), "--repo", self.repository,
-             "--comment", body, "--reason", reason])
+        self.write(["gh", "issue", "close", str(number), "--repo", self.repository,
+                    "--comment", body, "--reason", reason], f"issue #{number}")
+
+    def write(self, args: list[str], what: str) -> None:
+        done = run(args, check=False, timeout=GH_TIMEOUT)
+        if done.returncode != 0:
+            raise failed(done, what)
 
 
 TAGS_QUERY = """
@@ -267,8 +284,11 @@ def tag_page(page: dict, repo_id: int, tags: dict[str, str | None]) -> str | Non
     """Adds one page of the tag listing to `tags`; returns the cursor of
     the next page, if any. Anything unexpected is transient, so a
     partial listing never decides a yank."""
-    if page.get("errors"):
-        raise Transient(f"GitHub's tag listing failed: {str(page['errors'])[:200]}")
+    errors = page.get("errors")
+    if errors:
+        if any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors):
+            raise RateLimited("GitHub's API rate limit ran out (the tag listing)")
+        raise Transient(f"GitHub's tag listing failed: {str(errors)[:200]}")
     node = (page.get("data") or {}).get("node") or {}
     if node.get("databaseId") != repo_id:
         raise Transient("GitHub listed tags for a different repository")
@@ -279,8 +299,17 @@ def tag_page(page: dict, repo_id: int, tags: dict[str, str | None]) -> str | Non
         # A tag counts by name whatever it points at: a yank tag on a tree
         # still yanks, and a release tag on one is refused by the bot.
         tags[str(ref["name"])] = peel(ref.get("target"))
-    info = refs.get("pageInfo") or {}
-    return info.get("endCursor") if info.get("hasNextPage") else None
+    # A listing that ends early would read missing yank tags as deleted,
+    # so pagination must say plainly whether more follows.
+    info = refs.get("pageInfo")
+    if not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
+        raise Transient("GitHub's tag listing did not say whether more pages follow")
+    if not info["hasNextPage"]:
+        return None
+    cursor = info.get("endCursor")
+    if not isinstance(cursor, str) or not cursor:
+        raise Transient("GitHub's tag listing has more pages but no cursor")
+    return cursor
 
 
 def peel(target: dict | None) -> str | None:
@@ -339,6 +368,8 @@ def requests(github: GitHub, errors: list[str]) -> dict[str, list[int]]:
                     "The title must be `sync: github.com/<owner>/<repo>`, in lowercase.",
                     completed=False,
                 )
+            except RateLimited:
+                raise
             except Exception as error:  # noqa: BLE001 - keep draining
                 errors.append(f"#{issue['number']}: {error}")
             continue
@@ -430,20 +461,22 @@ def drain(github: GitHub, errors: list[str], clock=time.monotonic) -> dict[str, 
     on or close an issue are appended to `errors`; the next drain resolves it."""
     start = clock()
     results: dict[str, Result] = {}
-    for package, numbers in requests(github, errors).items():
-        if clock() - start > BUDGET:
-            break  # left open, untouched, for the next drain
-        try:
+    try:
+        for package, numbers in requests(github, errors).items():
+            if clock() - start > BUDGET:
+                break  # left open, untouched, for the next drain
             result = sync_one(github, package)
-        except RateLimited as error:
-            errors.append(f"{error}; the remaining requests wait for the next drain")
-            break
-        results[package] = result
-        for number in numbers:
-            try:
-                resolve(github, package, result, number)
-            except Exception as error:  # noqa: BLE001 - keep draining
-                errors.append(f"#{number}: {error}")
+            results[package] = result
+            for number in numbers:
+                try:
+                    resolve(github, package, result, number)
+                except RateLimited:
+                    raise
+                except Exception as error:  # noqa: BLE001 - keep draining
+                    errors.append(f"#{number}: {error}")
+    except RateLimited as error:
+        # Nothing more is counted against any request until it recovers.
+        errors.append(f"{error}; the remaining requests wait for the next drain")
     return results
 
 

@@ -184,11 +184,53 @@ class DrainTests(unittest.TestCase):
         cursor = drain.tag_page(page, 7, tags)
         self.assertEqual(cursor, "next")
         self.assertEqual(tags, {"v1.0.0": "c" * 40, "yank/v1.0.0": None})
-        for bad in ({"data": {"node": None}}, {"errors": [{"type": "RATE_LIMITED"}]},
+        def page_with(info):
+            return {"data": {"node": {"databaseId": 7, "refs": {"pageInfo": info, "nodes": []}}}}
+
+        self.assertIsNone(drain.tag_page(page_with({"hasNextPage": False}), 7, {}))
+        for bad in ({"data": {"node": None}}, {"errors": [{"type": "INTERNAL"}]},
                     {"data": {"node": {"databaseId": 7, "refs": None}}},
-                    {"data": {"node": {"databaseId": 8, "refs": {"nodes": []}}}}):
+                    {"data": {"node": {"databaseId": 8, "refs": {"nodes": []}}}},
+                    {"data": {"node": {"databaseId": 7, "refs": {"nodes": []}}}},
+                    page_with({}), page_with({"hasNextPage": "yes"}),
+                    page_with({"hasNextPage": True, "endCursor": None}),
+                    page_with({"hasNextPage": True, "endCursor": ""})):
             with self.assertRaises(Transient):
                 drain.tag_page(bad, 7, {})
+        with self.assertRaises(RateLimited):
+            drain.tag_page({"errors": [{"type": "RATE_LIMITED"}]}, 7, {})
+
+    def test_the_tag_listing_is_complete_or_not_used(self):
+        import json
+        import subprocess
+        from unittest import mock
+
+        def pages(*cursors):
+            replies = iter(cursors)
+
+            def fake_run(args, check=True, **kwargs):
+                cursor = next(replies)
+                info = {"hasNextPage": cursor is not None, "endCursor": cursor}
+                page = {"data": {"node": {"databaseId": 7, "refs": {
+                    "pageInfo": info, "nodes": [{"name": f"t{cursor}", "target": None}]}}}}
+                return subprocess.CompletedProcess(args, 0, json.dumps(page), "")
+            return fake_run
+
+        github = drain.GitHub.__new__(drain.GitHub)
+        repo = Repo(7, "acme/a", node_id="N")
+        with mock.patch.object(drain, "run", pages("a", "b", None)):
+            self.assertEqual(len(github.tags(repo)), 3)
+        with mock.patch.object(drain, "run", pages("a", "a")):
+            with self.assertRaises(Transient):
+                github.tags(repo)
+        with mock.patch.object(drain, "run", pages(*[str(i) for i in range(60)])):
+            with self.assertRaises(Rejected):
+                github.tags(repo)
+        # A page that arrives after the deadline is not used.
+        ticks = iter([0, 0, drain.TAGS_TIME + 1])
+        with mock.patch.object(drain, "run", pages(None)):
+            with self.assertRaises(Transient):
+                github.tags(repo, clock=lambda: next(ticks))
 
     def test_too_many_tags_is_a_rejection(self):
         github = FakeGitHub([issue(1, "sync: github.com/acme/huge")],
@@ -205,6 +247,17 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(github.comments_posted, [])
         self.assertEqual(github.closed, [])
         self.assertEqual(github.synced, [])
+        self.assertIn("rate limit", errors[0])
+
+        class LimitedWrites(FakeGitHub):
+            def close(self, number, body, completed):
+                raise RateLimited("GitHub's API rate limit ran out (issue)")
+
+        writes = LimitedWrites([issue(1, "sync: github.com/acme/a"),
+                                issue(2, "sync: github.com/acme/b")])
+        errors = run(writes)
+        self.assertEqual(writes.synced, ["github.com/acme/a"])
+        self.assertEqual(len(errors), 1)
         self.assertIn("rate limit", errors[0])
 
     def test_results_decided_against_a_stale_main_are_redone(self):
