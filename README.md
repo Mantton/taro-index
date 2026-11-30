@@ -37,7 +37,9 @@ maintainer repairs it.
 
 - `.github/workflows/sync.yml` drains sync issues with `taro-index-sync`, built
   from a pinned Taro commit (`TARO_REV`). It runs when a sync issue opens and
-  every 30 minutes, which retries requests a failure left open.
+  every 30 minutes, which retries requests a failure left open. GitHub turns
+  schedules off after 60 days without repository activity; re-enable the
+  workflow if that happens (issue-triggered runs still drain everything).
 - `.github/workflows/check.yml` checks every pull request and push. Package
   files come only from the sync bot, so a pull request that adds or changes
   one fails the check; merging a deliberate repair means overriding it. A push

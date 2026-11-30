@@ -27,8 +27,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 
@@ -120,16 +122,32 @@ class GitHub:
         run(["git", "clean", "--quiet", "-fdx", "--", "github.com"])
         return run(["git", "rev-parse", "HEAD"]).stdout.strip()
 
+    def main_moved(self, base: str) -> bool:
+        """Whether `origin/main` is no longer `base`."""
+        listed = run(["git", "ls-remote", "origin", "refs/heads/main"]).stdout.split()
+        return not listed or listed[0] != base
+
     def sync(self, package: str, repo: Repo) -> Result:
+        return self.bot(["sync", "--index", ".", "--package", package,
+                         "--repo-id", str(repo.id), "--repo-name", repo.full_name])
+
+    def block(self, package: str) -> Result:
+        """Applies only the maintainers' blocks, for a repository that is gone."""
+        return self.bot(["block", "--index", ".", "--package", package])
+
+    def bot(self, args: list[str]) -> Result:
+        # No tokens, and a temporary directory of its own: a killed bot
+        # cannot clean up its scratch repositories, so they go with it.
+        scratch = tempfile.mkdtemp(prefix="taro-index-sync-", dir=os.environ.get("RUNNER_TEMP"))
         environment = {k: v for k, v in os.environ.items() if k in BOT_ENVIRONMENT}
+        environment["TMPDIR"] = scratch
         try:
-            done = run(
-                ["taro-index-sync", "sync", "--index", ".", "--package", package,
-                 "--repo-id", str(repo.id), "--repo-name", repo.full_name],
-                check=False, timeout=SYNC_TIMEOUT, env=environment,
-            )
+            done = run(["taro-index-sync", *args], check=False, timeout=SYNC_TIMEOUT,
+                       env=environment)
         except subprocess.TimeoutExpired as error:
             raise Transient(f"the sync took longer than {SYNC_TIMEOUT} seconds") from error
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
         if done.returncode == 0:
             report = json.loads(done.stdout)
             return Result(str(report["outcome"]), [str(m) for m in report["messages"]])
@@ -191,7 +209,10 @@ def attempts(github: GitHub, number: int) -> int:
 def requests(github: GitHub, errors: list[str]) -> dict[str, list[int]]:
     """Open sync requests by package, oldest first. Malformed ones are closed."""
     found: dict[str, list[int]] = {}
-    for issue in sorted(github.open_issues(), key=lambda issue: issue["number"]):
+    # Requests nothing has commented on yet (never attempted) go first, so
+    # slow retries cannot hold up new requests.
+    order = lambda issue: (issue.get("comments", 0) > 0, issue["number"])  # noqa: E731
+    for issue in sorted(github.open_issues(), key=order):
         title = (issue.get("title") or "").strip()
         if not title.lower().startswith("sync:"):
             continue  # not a sync request; left for people
@@ -214,23 +235,39 @@ def requests(github: GitHub, errors: list[str]) -> dict[str, list[int]]:
 def sync_one(github: GitHub, package: str) -> Result:
     """Syncs and publishes one package. Anything unexpected is transient."""
     try:
-        base = github.refresh()
-        owner_repo = package.removeprefix("github.com/")
-        repo = github.repo(owner_repo)
-        if repo is None:
-            return Result("rejected", [f"github.com/{owner_repo} is not a public repository"])
-        result = github.sync(package, repo)
-        if result.outcome != "changed":
-            return result
-        now = github.repo_by_id(repo.id)
-        if now is None or not same_name(now.full_name, repo.full_name):
-            raise Transient("the repository was renamed, replaced or made private during the sync")
-        github.publish(base, package)
-        return result
+        for _ in range(3):
+            base = github.refresh()
+            result = sync_at(github, package, base)
+            # A result that changed nothing was decided against `base`; if
+            # main moved meanwhile (say, a maintainer repair), decide again.
+            if result.outcome == "changed" or not github.main_moved(base):
+                return result
+        raise Transient("the index kept changing during the sync")
     except Transient as error:
         return Result("transient", [str(error)])
     except Exception as error:  # noqa: BLE001 - one package never stops the drain
         return Result("transient", [f"unexpected error: {type(error).__name__}: {error}"])
+
+
+def sync_at(github: GitHub, package: str, base: str) -> Result:
+    owner_repo = package.removeprefix("github.com/")
+    repo = github.repo(owner_repo)
+    if repo is None:
+        reason = f"github.com/{owner_repo} is not a public repository"
+        # The maintainers' blocks still apply to what is already indexed.
+        blocks = github.block(package)
+        if blocks.outcome == "changed":
+            github.publish(base, package)
+            return Result("changed", [reason, *blocks.messages])
+        return Result("rejected", [reason])
+    result = github.sync(package, repo)
+    if result.outcome != "changed":
+        return result
+    now = github.repo_by_id(repo.id)
+    if now is None or not same_name(now.full_name, repo.full_name):
+        raise Transient("the repository was renamed, replaced or made private during the sync")
+    github.publish(base, package)
+    return result
 
 
 def resolve(github: GitHub, package: str, result: Result, number: int) -> None:

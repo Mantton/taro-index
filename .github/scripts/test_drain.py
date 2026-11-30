@@ -8,7 +8,7 @@ from drain import MARKER, Repo, Result, Transient
 
 class FakeGitHub(drain.GitHub):
     def __init__(self, issues, repos=None, results=None, publish_errors=None, comments=None,
-                 renamed=()):
+                 renamed=(), blocks=None, moves=0):
         self.issues = issues
         self.repos = repos or {}
         self.results = results or {}
@@ -21,6 +21,8 @@ class FakeGitHub(drain.GitHub):
         self.comments_posted = []
         self.closed = []
         self.refreshes = 0
+        self.blocks = blocks or {}
+        self.moves = moves
 
     def open_issues(self):
         return self.issues
@@ -38,6 +40,15 @@ class FakeGitHub(drain.GitHub):
     def repo_by_id(self, repo_id):
         name = self.names[repo_id]
         return Repo(repo_id, "someone/else" if name in self.renamed else name)
+
+    def main_moved(self, base):
+        if self.moves:
+            self.moves -= 1
+            return True
+        return False
+
+    def block(self, package):
+        return self.blocks.get(package, Result("noop", ["no maintainer blocks to apply"]))
 
     def refresh(self):
         self.refreshes += 1
@@ -63,8 +74,8 @@ class FakeGitHub(drain.GitHub):
         self.closed.append((number, body, completed))
 
 
-def issue(number, title):
-    return {"number": number, "title": title}
+def issue(number, title, comments=0):
+    return {"number": number, "title": title, "comments": comments}
 
 
 def marker(login="github-actions[bot]"):
@@ -121,6 +132,34 @@ class DrainTests(unittest.TestCase):
         [(number, body, completed)] = github.closed
         self.assertFalse(completed)
         self.assertIn("is not a public repository", body)
+
+    def test_blocks_apply_to_repositories_that_are_gone(self):
+        github = FakeGitHub(
+            [issue(1, "sync: github.com/acme/gone")], repos={"acme/gone": None},
+            blocks={"github.com/acme/gone": Result("changed", ["yanked 1.0.0: blocked"])},
+        )
+        run(github)
+        self.assertEqual(github.published, [("base1", "github.com/acme/gone")])
+        [(_, body, _)] = github.closed
+        self.assertIn("is not a public repository", body)
+        self.assertIn("yanked 1.0.0", body)
+
+    def test_results_decided_against_a_stale_main_are_redone(self):
+        github = FakeGitHub([issue(1, "sync: github.com/acme/a")], moves=1)
+        run(github)
+        self.assertEqual(github.synced, ["github.com/acme/a", "github.com/acme/a"])
+        self.assertEqual(len(github.closed), 1)
+
+        churn = FakeGitHub([issue(1, "sync: github.com/acme/a")], moves=10)
+        run(churn)
+        self.assertIn("kept changing", churn.comments_posted[0][1])
+
+    def test_new_requests_go_before_retries(self):
+        ticks = iter([0, 0, drain.BUDGET + 1])
+        github = FakeGitHub([issue(1, "sync: github.com/acme/slow", comments=2),
+                             issue(2, "sync: github.com/acme/new")])
+        run(github, clock=lambda: next(ticks))
+        self.assertEqual(github.synced, ["github.com/acme/new"])
 
     def test_renames_during_a_sync_are_not_published(self):
         github = FakeGitHub(
