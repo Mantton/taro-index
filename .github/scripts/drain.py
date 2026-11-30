@@ -48,6 +48,12 @@ BOT_LOGIN = "github-actions[bot]"
 # starts no new package (the job's timeout is 30 minutes).
 SYNC_TIMEOUT = 300
 BUDGET = 18 * 60
+# Seconds one GitHub API call may take.
+GH_TIMEOUT = 60
+# The tag listing: pages of 100 (one GraphQL point each, from the
+# workflow token's 1,000 an hour) and seconds in all.
+MAX_TAG_PAGES = 50
+TAGS_TIME = 120
 # Limits on what one comment reports.
 MAX_MESSAGES = 40
 MAX_MESSAGE_CHARS = 400
@@ -57,6 +63,21 @@ BOT_ENVIRONMENT = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "RUNNER_TEMP")
 
 class Transient(Exception):
     """A failure worth retrying."""
+
+
+class Rejected(Exception):
+    """A request that can never succeed as it stands."""
+
+
+class RateLimited(Exception):
+    """GitHub's API budget ran out: the bot's shortage, not the package's,
+    so the drain stops without counting an attempt."""
+
+
+def failed(done: subprocess.CompletedProcess[str], what: str) -> Exception:
+    if re.search(r"rate limit|HTTP 429", done.stderr, re.IGNORECASE):
+        return RateLimited(f"GitHub's API rate limit ran out ({what})")
+    return Transient(f"GitHub did not answer {what}: {done.stderr.strip()[:200]}")
 
 
 @dataclass
@@ -88,9 +109,10 @@ class GitHub:
 
     def api(self, path: str) -> list | dict:
         """A GitHub API GET, following every page of a list."""
-        done = run(["gh", "api", "--paginate", "--slurp", path], check=False)
+        done = run(["gh", "api", "--paginate", "--slurp", path], check=False,
+                   timeout=GH_TIMEOUT)
         if done.returncode != 0:
-            raise Transient(f"GitHub did not answer {path}: {done.stderr.strip()[:200]}")
+            raise failed(done, path)
         pages = json.loads(done.stdout)
         if pages and isinstance(pages[0], list):
             return [item for page in pages for item in page]
@@ -111,35 +133,40 @@ class GitHub:
         return self._repo(f"repositories/{repo_id}")
 
     def _repo(self, path: str) -> Repo | None:
-        done = run(["gh", "api", path], check=False)
+        done = run(["gh", "api", path], check=False, timeout=GH_TIMEOUT)
         if done.returncode != 0:
             if "HTTP 404" in done.stderr or "Not Found" in done.stderr:
                 return None
-            raise Transient(f"GitHub did not answer {path}")
+            raise failed(done, path)
         data = json.loads(done.stdout)
         if data.get("private") or data.get("visibility", "public") != "public":
             return None
         return Repo(id=int(data["id"]), full_name=str(data["full_name"]),
                     node_id=str(data.get("node_id", "")))
 
-    def tags(self, repo: Repo) -> dict[str, str]:
-        """The repository's tags, name to peeled commit, listed by its ID."""
+    def tags(self, repo: Repo, clock=time.monotonic) -> dict[str, str | None]:
+        """The repository's complete tag listing by its ID: each name maps to
+        the commit it peels to, or None when it points at anything else."""
         if not repo.node_id:
             raise Transient("GitHub did not give the repository's node ID")
-        done = run(["gh", "api", "graphql", "--paginate", "--slurp",
-                    "-f", f"query={TAGS_QUERY}", "-f", f"id={repo.node_id}"], check=False)
-        if done.returncode != 0:
-            raise Transient(f"GitHub did not list the tags: {done.stderr.strip()[:200]}")
-        tags: dict[str, str] = {}
-        for page in json.loads(done.stdout):
-            node = (page.get("data") or {}).get("node") or {}
-            if node.get("databaseId") != repo.id:
-                raise Transient("GitHub listed tags for a different repository")
-            for ref in node["refs"]["nodes"]:
-                commit = peel(ref.get("target"))
-                if commit:
-                    tags[ref["name"]] = commit
-        return tags
+        start = clock()
+        tags: dict[str, str | None] = {}
+        cursor = None
+        for _ in range(MAX_TAG_PAGES):
+            if clock() - start > TAGS_TIME:
+                raise Transient(f"listing the tags took longer than {TAGS_TIME} seconds")
+            args = ["gh", "api", "graphql", "-f", f"query={TAGS_QUERY}",
+                    "-f", f"id={repo.node_id}"]
+            if cursor:
+                args += ["-f", f"endCursor={cursor}"]
+            done = run(args, check=False, timeout=GH_TIMEOUT)
+            if done.returncode != 0:
+                raise failed(done, "the tag listing")
+            cursor = tag_page(json.loads(done.stdout), repo.id, tags)
+            if not cursor:
+                return tags
+        raise Rejected(f"the repository has more than {MAX_TAG_PAGES * 100} tags; "
+                       "delete tags that are not releases and request another sync")
 
     def refresh(self) -> str:
         """Resets the checkout to the current `origin/main` and returns it."""
@@ -236,6 +263,26 @@ query($id: ID!, $endCursor: String) {
 """
 
 
+def tag_page(page: dict, repo_id: int, tags: dict[str, str | None]) -> str | None:
+    """Adds one page of the tag listing to `tags`; returns the cursor of
+    the next page, if any. Anything unexpected is transient, so a
+    partial listing never decides a yank."""
+    if page.get("errors"):
+        raise Transient(f"GitHub's tag listing failed: {str(page['errors'])[:200]}")
+    node = (page.get("data") or {}).get("node") or {}
+    if node.get("databaseId") != repo_id:
+        raise Transient("GitHub listed tags for a different repository")
+    refs = node.get("refs")
+    if not isinstance(refs, dict) or not isinstance(refs.get("nodes"), list):
+        raise Transient("GitHub's tag listing was incomplete")
+    for ref in refs["nodes"]:
+        # A tag counts by name whatever it points at: a yank tag on a tree
+        # still yanks, and a release tag on one is refused by the bot.
+        tags[str(ref["name"])] = peel(ref.get("target"))
+    info = refs.get("pageInfo") or {}
+    return info.get("endCursor") if info.get("hasNextPage") else None
+
+
 def peel(target: dict | None) -> str | None:
     """The commit a tag target finally names, or None (a tree, a blob, or
     tags nested deeper than the query reads)."""
@@ -309,6 +356,8 @@ def sync_one(github: GitHub, package: str) -> Result:
             if result.outcome == "changed" or not github.main_moved(base):
                 return result
         raise Transient("the index kept changing during the sync")
+    except RateLimited:
+        raise
     except Transient as error:
         return Result("transient", [str(error)])
     except Exception as error:  # noqa: BLE001 - one package never stops the drain
@@ -341,7 +390,10 @@ def sync_at(github: GitHub, package: str) -> tuple[Result, str]:
     if repo is None:
         return with_blocks(Result(
             "rejected", [f"github.com/{owner_repo} is not a public repository"])), base
-    tags = github.tags(repo)
+    try:
+        tags = github.tags(repo)
+    except Rejected as error:
+        return with_blocks(Result("rejected", [str(error)])), base
     result = github.sync(package, repo, tags)
     if result.outcome != "changed":
         return with_blocks(result), base
@@ -381,7 +433,11 @@ def drain(github: GitHub, errors: list[str], clock=time.monotonic) -> dict[str, 
     for package, numbers in requests(github, errors).items():
         if clock() - start > BUDGET:
             break  # left open, untouched, for the next drain
-        result = sync_one(github, package)
+        try:
+            result = sync_one(github, package)
+        except RateLimited as error:
+            errors.append(f"{error}; the remaining requests wait for the next drain")
+            break
         results[package] = result
         for number in numbers:
             try:

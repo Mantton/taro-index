@@ -3,12 +3,12 @@
 import unittest
 
 import drain
-from drain import MARKER, Repo, Result, Transient
+from drain import MARKER, RateLimited, Rejected, Repo, Result, Transient
 
 
 class FakeGitHub(drain.GitHub):
     def __init__(self, issues, repos=None, results=None, publish_errors=None, comments=None,
-                 renamed=(), blocks=None, moves=0):
+                 renamed=(), blocks=None, moves=0, listings=None):
         self.issues = issues
         self.repos = repos or {}
         self.results = results or {}
@@ -23,6 +23,7 @@ class FakeGitHub(drain.GitHub):
         self.refreshes = 0
         self.blocks = blocks or {}
         self.moves = moves
+        self.listings = listings or {}
 
     def open_issues(self):
         return self.issues
@@ -55,7 +56,10 @@ class FakeGitHub(drain.GitHub):
         return f"base{self.refreshes}"
 
     def tags(self, repo):
-        return {"v1.0.0": "1" * 40}
+        listed = self.listings.get(repo.full_name, {"v1.0.0": "1" * 40})
+        if isinstance(listed, Exception):
+            raise listed
+        return listed
 
     def sync(self, package, repo, tags):
         self.synced.append(package)
@@ -169,6 +173,39 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(drain.peel({"__typename": "Tag", "oid": "t", "target": commit}), "c" * 40)
         self.assertIsNone(drain.peel({"__typename": "Tree", "oid": "x"}))
         self.assertIsNone(drain.peel({"__typename": "Tag", "oid": "t", "target": None}))
+
+    def test_tag_pages_keep_every_name_and_reject_anything_partial(self):
+        commit = {"__typename": "Commit", "oid": "c" * 40}
+        page = {"data": {"node": {"databaseId": 7, "refs": {
+            "pageInfo": {"hasNextPage": True, "endCursor": "next"},
+            "nodes": [{"name": "v1.0.0", "target": commit},
+                      {"name": "yank/v1.0.0", "target": {"__typename": "Tree", "oid": "t"}}]}}}}
+        tags = {}
+        cursor = drain.tag_page(page, 7, tags)
+        self.assertEqual(cursor, "next")
+        self.assertEqual(tags, {"v1.0.0": "c" * 40, "yank/v1.0.0": None})
+        for bad in ({"data": {"node": None}}, {"errors": [{"type": "RATE_LIMITED"}]},
+                    {"data": {"node": {"databaseId": 7, "refs": None}}},
+                    {"data": {"node": {"databaseId": 8, "refs": {"nodes": []}}}}):
+            with self.assertRaises(Transient):
+                drain.tag_page(bad, 7, {})
+
+    def test_too_many_tags_is_a_rejection(self):
+        github = FakeGitHub([issue(1, "sync: github.com/acme/huge")],
+                            listings={"acme/huge": Rejected("more than 5000 tags")})
+        run(github)
+        [(_, body, completed)] = github.closed
+        self.assertFalse(completed)
+        self.assertIn("more than 5000 tags", body)
+
+    def test_rate_limits_stop_the_drain_without_counting_attempts(self):
+        github = FakeGitHub([issue(1, "sync: github.com/acme/a"), issue(2, "sync: github.com/acme/b")],
+                            listings={"acme/a": RateLimited("GitHub's API rate limit ran out")})
+        errors = run(github)
+        self.assertEqual(github.comments_posted, [])
+        self.assertEqual(github.closed, [])
+        self.assertEqual(github.synced, [])
+        self.assertIn("rate limit", errors[0])
 
     def test_results_decided_against_a_stale_main_are_redone(self):
         github = FakeGitHub([issue(1, "sync: github.com/acme/a")], moves=1)
