@@ -1,4 +1,4 @@
-"""Tests for drain.py with a fake GitHub. Run: python3 -m unittest discover .github/scripts"""
+"""Tests for drain.py with a fake GitHub. Run: python3 -m unittest discover -s .github/scripts"""
 
 import unittest
 
@@ -7,59 +7,85 @@ from drain import MARKER, Repo, Result, Transient
 
 
 class FakeGitHub(drain.GitHub):
-    def __init__(self, issues, repos=None, results=None, publish_error=None):
+    def __init__(self, issues, repos=None, results=None, publish_errors=None, comments=None,
+                 renamed=()):
         self.issues = issues
         self.repos = repos or {}
         self.results = results or {}
-        self.publish_error = publish_error
+        self.publish_errors = publish_errors or {}
+        self.issue_comments = comments or {}
+        self.renamed = set(renamed)
+        self.names = {}
+        self.synced = []
         self.published = []
-        self.comments = []
+        self.comments_posted = []
         self.closed = []
+        self.refreshes = 0
 
     def open_issues(self):
         return self.issues
 
+    def comments(self, number):
+        return self.issue_comments.get(number, [])
+
     def repo(self, owner_repo):
-        repo = self.repos.get(owner_repo, Repo(1, owner_repo))
-        if isinstance(repo, Exception):
-            raise repo
-        return repo
+        if owner_repo in self.repos:
+            return self.repos[owner_repo]
+        repo_id = 1000 + len(self.names)
+        self.names[repo_id] = owner_repo
+        return Repo(repo_id, owner_repo)
+
+    def repo_by_id(self, repo_id):
+        name = self.names[repo_id]
+        return Repo(repo_id, "someone/else" if name in self.renamed else name)
+
+    def refresh(self):
+        self.refreshes += 1
+        return f"base{self.refreshes}"
 
     def sync(self, package, repo):
+        self.synced.append(package)
         result = self.results.get(package, Result("noop", ["the index is up to date"]))
         if isinstance(result, Exception):
             raise result
         return result
 
-    def head(self):
-        return "base"
-
-    def publish(self, base, packages):
-        if self.publish_error:
-            raise Transient(self.publish_error)
-        self.published.append((base, packages))
+    def publish(self, base, package):
+        error = self.publish_errors.get(package)
+        if error:
+            raise Transient(error)
+        self.published.append((base, package))
 
     def comment(self, number, body):
-        self.comments.append((number, body))
+        self.comments_posted.append((number, body))
 
     def close(self, number, body, completed):
         self.closed.append((number, body, completed))
 
 
-def issue(number, title, comments=()):
-    return {"number": number, "title": title, "comments": list(comments)}
+def issue(number, title):
+    return {"number": number, "title": title}
 
 
-def bot_comment(body):
-    return {"body": body, "author": {"login": "github-actions"}}
+def marker(login="github-actions[bot]"):
+    return {"body": MARKER + "\nretrying", "user": {"login": login}}
+
+
+def run(github, clock=None):
+    errors = []
+    if clock:
+        drain.drain(github, errors, clock=clock)
+    else:
+        drain.drain(github, errors)
+    return errors
 
 
 class DrainTests(unittest.TestCase):
     def test_other_issues_are_left_alone(self):
         github = FakeGitHub([issue(1, "Question about the index"), issue(2, "Sync is slow")])
-        drain.drain(github)
+        run(github)
         self.assertEqual(github.closed, [])
-        self.assertEqual(github.comments, [])
+        self.assertEqual(github.comments_posted, [])
 
     def test_malformed_sync_titles_are_rejected(self):
         github = FakeGitHub([
@@ -69,11 +95,12 @@ class DrainTests(unittest.TestCase):
             issue(4, "sync: github.com/acme/.."),
             issue(5, "sync: github.com/acme/http.git"),
         ])
-        drain.drain(github)
+        run(github)
         self.assertEqual([number for number, _, completed in github.closed if not completed],
                          [1, 2, 3, 4, 5])
+        self.assertEqual(github.synced, [])
 
-    def test_changes_are_pushed_once_and_every_request_closed(self):
+    def test_each_package_is_published_from_a_fresh_base_and_closed(self):
         github = FakeGitHub(
             [issue(1, "sync: github.com/acme/http"), issue(2, "sync: github.com/acme/io"),
              issue(3, "sync: github.com/acme/http")],
@@ -82,23 +109,36 @@ class DrainTests(unittest.TestCase):
                 "github.com/acme/io": Result("changed", ["added 0.3.0 (`v0.3.0`)"]),
             },
         )
-        drain.drain(github)
-        self.assertEqual(github.published, [("base", ["github.com/acme/http", "github.com/acme/io"])])
-        self.assertEqual(sorted(number for number, _, completed in github.closed if completed), [1, 2, 3])
+        run(github)
+        self.assertEqual(github.published,
+                         [("base1", "github.com/acme/http"), ("base2", "github.com/acme/io")])
+        self.assertEqual(sorted(number for number, _, completed in github.closed if completed),
+                         [1, 2, 3])
 
     def test_private_or_missing_repositories_are_rejected(self):
         github = FakeGitHub([issue(1, "sync: github.com/acme/secret")], repos={"acme/secret": None})
-        drain.drain(github)
+        run(github)
         [(number, body, completed)] = github.closed
         self.assertFalse(completed)
         self.assertIn("is not a public repository", body)
+
+    def test_renames_during_a_sync_are_not_published(self):
+        github = FakeGitHub(
+            [issue(1, "sync: github.com/acme/http")],
+            results={"github.com/acme/http": Result("changed", ["added 1.0.0"])},
+            renamed={"acme/http"},
+        )
+        run(github)
+        self.assertEqual(github.published, [])
+        [(number, comment)] = github.comments_posted
+        self.assertIn("renamed, replaced or made private", comment)
 
     def test_noops_and_rejections_close_with_the_reason(self):
         github = FakeGitHub(
             [issue(1, "sync: github.com/acme/a"), issue(2, "sync: github.com/acme/b")],
             results={"github.com/acme/b": Result("rejected", ["`v1.0.0` is not indexed: bad"])},
         )
-        drain.drain(github)
+        run(github)
         self.assertEqual(github.published, [])
         closed = {number: (body, completed) for number, body, completed in github.closed}
         self.assertTrue(closed[1][1])
@@ -109,43 +149,64 @@ class DrainTests(unittest.TestCase):
     def test_transient_failures_retry_up_to_the_cap(self):
         failing = {"github.com/acme/http": Transient("network down")}
         fresh = FakeGitHub([issue(1, "sync: github.com/acme/http")], results=failing)
-        drain.drain(fresh)
+        run(fresh)
         self.assertEqual(fresh.closed, [])
-        [(_, comment)] = fresh.comments
+        [(_, comment)] = fresh.comments_posted
         self.assertIn(MARKER, comment)
         self.assertIn("attempt 1 of 3", comment)
 
         # Only the bot's own markers count.
-        spoofed = [{"body": MARKER, "author": {"login": "someone"}}] * 5
-        retried = FakeGitHub([issue(1, "sync: github.com/acme/http",
-                                    [bot_comment(MARKER)] + spoofed)], results=failing)
-        drain.drain(retried)
-        self.assertIn("attempt 2 of 3", retried.comments[0][1])
+        retried = FakeGitHub([issue(1, "sync: github.com/acme/http")], results=failing,
+                             comments={1: [marker()] + [marker("someone")] * 5})
+        run(retried)
+        self.assertIn("attempt 2 of 3", retried.comments_posted[0][1])
 
-        last = FakeGitHub([issue(1, "sync: github.com/acme/http",
-                                 [bot_comment(MARKER), bot_comment(MARKER)])], results=failing)
-        drain.drain(last)
+        last = FakeGitHub([issue(1, "sync: github.com/acme/http")], results=failing,
+                          comments={1: [marker(), marker()]})
+        run(last)
         [(_, body, completed)] = last.closed
         self.assertFalse(completed)
         self.assertIn("Gave up", body)
 
-    def test_failed_pushes_leave_changed_requests_open(self):
+    def test_unexpected_errors_are_transient_for_that_package_only(self):
         github = FakeGitHub(
-            [issue(1, "sync: github.com/acme/http"), issue(2, "sync: github.com/acme/io")],
-            results={"github.com/acme/http": Result("changed", ["added 1.0.0"])},
-            publish_error="pushing the index failed: rejected",
+            [issue(1, "sync: github.com/acme/a"), issue(2, "sync: github.com/acme/b")],
+            results={"github.com/acme/a": ValueError("bad JSON"),
+                     "github.com/acme/b": Result("changed", ["added 1.0.0"])},
         )
-        drain.drain(github)
-        self.assertEqual([number for number, _ in github.comments], [1])
-        self.assertEqual([number for number, _, _ in github.closed], [2])
+        run(github)
+        self.assertEqual([number for number, _ in github.comments_posted], [1])
+        self.assertIn("ValueError", github.comments_posted[0][1])
+        self.assertEqual(github.published, [("base2", "github.com/acme/b")])
 
-    def test_messages_cannot_mention_people(self):
+    def test_one_failed_push_does_not_fail_other_packages(self):
         github = FakeGitHub(
-            [issue(1, "sync: github.com/acme/http")],
-            results={"github.com/acme/http": Result("rejected", ["`@octocat` is not indexed"])},
+            [issue(1, "sync: github.com/acme/a"), issue(2, "sync: github.com/acme/b")],
+            results={"github.com/acme/a": Result("changed", ["added 1.0.0"]),
+                     "github.com/acme/b": Result("changed", ["added 2.0.0"])},
+            publish_errors={"github.com/acme/a": "the index check failed"},
         )
-        drain.drain(github)
-        self.assertNotIn("@octocat", github.closed[0][1])
+        run(github)
+        self.assertEqual([number for number, _ in github.comments_posted], [1])
+        self.assertEqual([(number, completed) for number, _, completed in github.closed],
+                         [(2, True)])
+
+    def test_the_budget_leaves_later_packages_untouched(self):
+        ticks = iter([0, 0, drain.BUDGET + 1])
+        github = FakeGitHub([issue(1, "sync: github.com/acme/a"),
+                             issue(2, "sync: github.com/acme/b")])
+        run(github, clock=lambda: next(ticks))
+        self.assertEqual(github.synced, ["github.com/acme/a"])
+        self.assertEqual([number for number, _, _ in github.closed], [1])
+
+    def test_reports_are_bounded_and_rendered_as_text(self):
+        messages = ["[click](https://example.com) @octocat acme/http#1 ```"] + ["x" * 5000] * 100
+        text = drain.body("Could not sync:", messages)
+        self.assertLess(len(text), 20_000)
+        self.assertIn("... and 61 more", text)
+        fence = text.split("\n")[2].removesuffix("text")
+        self.assertEqual(fence, "````", "the fence is longer than any backtick run inside")
+        self.assertTrue(text.endswith("\n" + fence))
 
     def test_one_failing_issue_does_not_stop_the_rest(self):
         class Flaky(FakeGitHub):
@@ -155,8 +216,9 @@ class DrainTests(unittest.TestCase):
                 super().close(number, body, completed)
 
         github = Flaky([issue(1, "sync: github.com/acme/a"), issue(2, "sync: github.com/acme/b")])
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as exit:
             drain.main(github)
+        self.assertEqual(exit.exception.code, 1)
         self.assertEqual([number for number, _, _ in github.closed], [2])
 
 

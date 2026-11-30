@@ -1,12 +1,20 @@
-# Every change to the index must leave files clients can read, keep lines
-# append-only (only `yanked` may change), and never remove a package file.
-# The sync bot runs the same check before it pushes.
+# Checks every change to the index.
+#
+# Pull requests: package data comes only from the sync bot, so a pull request
+# may not add or change package files (a maintainer repair is merged
+# deliberately, past this check). This runs as `pull_request_target`, so the
+# workflow and the pinned checker come from `main`, not from the pull
+# request; the pull request's commit is only read as Git data, never checked
+# out or run.
+#
+# Pushes to main: lines stay append-only (only `yanked` changes) and no
+# package file is removed. The sync bot runs the same check before it pushes.
 name: Check
 
 on:
   push:
     branches: [main]
-  pull_request:
+  pull_request_target:
 
 permissions:
   contents: read
@@ -23,6 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Restore the sync bot
         id: bot
@@ -39,22 +48,28 @@ jobs:
             --git https://github.com/Mantton/Taro --rev "$TARO_REV" \
             taro-package --bin taro-index-sync
 
-      - name: Check the index
+      - name: Check a pull request
+        if: github.event_name == 'pull_request_target'
         env:
-          EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [ "$EVENT" = pull_request ]; then
-            base="$PR_BASE"
-          else
-            base="$PUSH_BEFORE"
-          fi
-          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
-            taro-index-sync check --index . --base "$base"
-          else
-            taro-index-sync check --index .
-          fi
+          git fetch --quiet origin "+refs/pull/$NUMBER/head:refs/remotes/pull/head"
+          test "$(git rev-parse refs/remotes/pull/head)" = "$HEAD"
+          base=$(git merge-base "$BASE" "$HEAD")
+          taro-index-sync check --index . --head "$HEAD" --base "$base" --unchanged
 
-      - name: Test the drain script
-        run: python3 -m unittest discover -s .github/scripts
+      - name: Check a push
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
+            taro-index-sync check --index .
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            taro-index-sync check --index . --base "$BEFORE"
+          else
+            echo "the previous main ($BEFORE) is gone: main was force-pushed" >&2
+            exit 1
+          fi

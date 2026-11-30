@@ -1,12 +1,15 @@
-# Indexes package releases. Opening a `sync: github.com/<owner>/<repo>` issue
-# (what `taro publish` does) runs a drain of every open sync issue; see
-# .github/scripts/drain.py. Runs never overlap, and a newer queued run may
-# replace a pending one: correctness comes from draining, not run order.
+# Indexes package releases by draining every open
+# `sync: github.com/<owner>/<repo>` issue (what `taro publish` opens); see
+# .github/scripts/drain.py. Runs never overlap. Any run drains every open
+# request, so a queued run replacing another loses nothing, and the schedule
+# retries requests a failure left open.
 name: Sync
 
 on:
   issues:
     types: [opened, reopened]
+  schedule:
+    - cron: "17,47 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -24,13 +27,12 @@ env:
 
 jobs:
   drain:
-    # Issue text is untrusted: only this prefix check reads it here. The drain
-    # script matches titles against a strict pattern.
-    if: github.event_name != 'issues' || startsWith(github.event.issue.title, 'sync:')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
 
       - name: Restore the sync bot
         id: bot

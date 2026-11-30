@@ -15,8 +15,9 @@ In the package's repository, set `version` in `package.toml`, tag that commit
 and opens a `sync: github.com/<owner>/<repo>` issue here, which runs the sync
 bot. Pushing tags to the repository is the only authority needed.
 
-To yank a version, push a tag `yank/v1.2.0` and run `taro publish --sync`;
-deleting the tag and syncing again unyanks it.
+To yank a version, push a tag `yank/<its release tag>`, such as
+`yank/v1.2.0`, and run `taro publish --sync`; deleting the tag and syncing
+again unyanks it.
 
 ## Layout
 
@@ -35,7 +36,30 @@ maintainer repairs it.
 ## Maintenance
 
 - `.github/workflows/sync.yml` drains sync issues with `taro-index-sync`, built
-  from a pinned Taro commit (`TARO_REV`).
-- `.github/workflows/check.yml` checks every push and pull request: files
-  clients can read, mode `100644`, append-only lines.
+  from a pinned Taro commit (`TARO_REV`). It runs when a sync issue opens and
+  every 30 minutes, which retries requests a failure left open.
+- `.github/workflows/check.yml` checks every pull request and push. Package
+  files come only from the sync bot, so a pull request that adds or changes
+  one fails the check; merging a deliberate repair means overriding it. A push
+  to `main` must keep lines append-only (only `yanked` changes) and never
+  remove a package file.
+- The bot pushes to `main` with the workflow token. If `main` is ever
+  protected by more than the no-deletion and no-force-push rules, give the
+  workflow a bypass, or every sync fails.
 - Bumping `TARO_REV` (in both workflows) updates the bot.
+
+### Takedowns
+
+`blocked.txt` at the root lists packages and versions the bot must not
+serve. Each line is a package name, which freezes the package (nothing is
+added, yanked or unyanked), or a name and a version, which keeps that version
+yanked and never indexes it. `#` starts a comment.
+
+```text
+# reason, link
+github.com/acme/http 1.2.0
+github.com/evil/pkg
+```
+
+The next sync of the package applies it. Published lines are never removed,
+so a blocked version stays readable by lockfiles that already pin it.

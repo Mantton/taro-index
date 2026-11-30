@@ -1,30 +1,51 @@
 #!/usr/bin/env python3
 """Drains every open sync issue.
 
-Each `sync: github.com/<owner>/<repo>` issue names a package. For each package
-this asks GitHub which repository the name resolves to, runs
-`taro-index-sync sync`, which decides everything about the package's index
-file, then commits and pushes the index once, and closes each issue with its
-result. A failure worth retrying leaves the issue open for the next drain, up
-to MAX_ATTEMPTS, so every issue ends in a terminal state.
+Each `sync: github.com/<owner>/<repo>` issue names a package. Packages are
+handled one at a time, each from the current `origin/main`:
+
+1. Ask GitHub which repository the name resolves to (its ID and name).
+2. Run `taro-index-sync sync`, which decides everything about the package's
+   index file.
+3. Ask GitHub again, by ID, that the repository still has that name, so a
+   name reassigned during the sync cannot be credited to the checked ID.
+4. Commit, check the commit against the base, and push.
+5. Close the package's issues with the result.
+
+A failure worth retrying leaves the issue open with a marker comment, and a
+scheduled drain retries it, up to MAX_ATTEMPTS, so every issue ends closed.
+Packages left when the time budget runs out are untouched and wait for the
+next drain.
 
 Issue titles and bodies are untrusted. Titles are matched against a strict
-pattern and nothing else from an issue reaches a command line.
+pattern, nothing else from an issue reaches a command line, and text the bot
+reports back is posted inside a code block.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 
-TITLE = re.compile(r"sync: (github\.com/([a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}))")
+TITLE = re.compile(r"sync: (github\.com/[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100})")
 MAX_ATTEMPTS = 3
 TRANSIENT_EXIT = 75
 MARKER = "<!-- taro-sync-transient -->"
-BOT_LOGIN = "github-actions"
+BOT_LOGIN = "github-actions[bot]"
+# Seconds one package's sync may take, and seconds after which a drain
+# starts no new package (the job's timeout is 30 minutes).
+SYNC_TIMEOUT = 300
+BUDGET = 18 * 60
+# Limits on what one comment reports.
+MAX_MESSAGES = 40
+MAX_MESSAGE_CHARS = 400
+# The environment the sync bot runs in: no tokens.
+BOT_ENVIRONMENT = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "RUNNER_TEMP")
 
 
 class Transient(Exception):
@@ -43,102 +64,135 @@ class Result:
     messages: list[str] = field(default_factory=list)
 
 
-def run(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, check=check, text=True, capture_output=True)
+def run(args: list[str], check: bool = True, **kwargs) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, check=check, text=True, capture_output=True, **kwargs)
+
+
+def same_name(a: str, b: str) -> bool:
+    return a.lower() == b.lower()
 
 
 class GitHub:
     """The GitHub and Git operations a drain needs; tests replace it."""
 
+    def __init__(self) -> None:
+        self.repository = os.environ["GITHUB_REPOSITORY"]
+
+    def api(self, path: str) -> list | dict:
+        """A GitHub API GET, following every page of a list."""
+        done = run(["gh", "api", "--paginate", "--slurp", path], check=False)
+        if done.returncode != 0:
+            raise Transient(f"GitHub did not answer {path}: {done.stderr.strip()[:200]}")
+        pages = json.loads(done.stdout)
+        if pages and isinstance(pages[0], list):
+            return [item for page in pages for item in page]
+        return pages[0] if pages else {}
+
     def open_issues(self) -> list[dict]:
-        out = run(
-            ["gh", "issue", "list", "--state", "open", "--limit", "500",
-             "--json", "number,title,comments"]
-        ).stdout
-        return json.loads(out)
+        issues = self.api(f"repos/{self.repository}/issues?state=open&per_page=100")
+        return [issue for issue in issues if "pull_request" not in issue]
+
+    def comments(self, number: int) -> list[dict]:
+        return self.api(f"repos/{self.repository}/issues/{number}/comments?per_page=100")
 
     def repo(self, owner_repo: str) -> Repo | None:
         """The public repository `owner_repo` resolves to, or None."""
-        done = run(["gh", "api", f"repos/{owner_repo}"], check=False)
+        return self._repo(f"repos/{owner_repo}")
+
+    def repo_by_id(self, repo_id: int) -> Repo | None:
+        return self._repo(f"repositories/{repo_id}")
+
+    def _repo(self, path: str) -> Repo | None:
+        done = run(["gh", "api", path], check=False)
         if done.returncode != 0:
-            if "Not Found" in done.stderr or "HTTP 404" in done.stderr:
+            if "HTTP 404" in done.stderr or "Not Found" in done.stderr:
                 return None
-            raise Transient(f"GitHub did not answer for {owner_repo}")
+            raise Transient(f"GitHub did not answer {path}")
         data = json.loads(done.stdout)
         if data.get("private") or data.get("visibility", "public") != "public":
             return None
         return Repo(id=int(data["id"]), full_name=str(data["full_name"]))
 
-    def sync(self, package: str, repo: Repo) -> Result:
-        done = run(
-            ["taro-index-sync", "sync", "--index", ".", "--package", package,
-             "--repo-id", str(repo.id), "--repo-name", repo.full_name],
-            check=False,
-        )
-        if done.returncode == 0:
-            report = json.loads(done.stdout)
-            return Result(report["outcome"], list(report["messages"]))
-        if done.returncode == TRANSIENT_EXIT:
-            raise Transient(done.stderr.strip() or "the sync failed")
-        raise Transient(f"the sync bot exited with {done.returncode}: {done.stderr.strip()}")
-
-    def head(self) -> str:
+    def refresh(self) -> str:
+        """Resets the checkout to the current `origin/main` and returns it."""
+        run(["git", "fetch", "--quiet", "origin", "main"])
+        run(["git", "reset", "--quiet", "--hard", "FETCH_HEAD"])
+        run(["git", "clean", "--quiet", "-fdx", "--", "github.com"])
         return run(["git", "rev-parse", "HEAD"]).stdout.strip()
 
-    def publish(self, base: str, packages: list[str]) -> None:
-        """Commits the changed index files, checks them against `base` and
-        pushes. Raises Transient if anything fails, leaving the index as it was."""
+    def sync(self, package: str, repo: Repo) -> Result:
+        environment = {k: v for k, v in os.environ.items() if k in BOT_ENVIRONMENT}
+        try:
+            done = run(
+                ["taro-index-sync", "sync", "--index", ".", "--package", package,
+                 "--repo-id", str(repo.id), "--repo-name", repo.full_name],
+                check=False, timeout=SYNC_TIMEOUT, env=environment,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise Transient(f"the sync took longer than {SYNC_TIMEOUT} seconds") from error
+        if done.returncode == 0:
+            report = json.loads(done.stdout)
+            return Result(str(report["outcome"]), [str(m) for m in report["messages"]])
+        if done.returncode == TRANSIENT_EXIT:
+            raise Transient(done.stderr.strip()[:1000] or "the sync failed")
+        raise Transient(f"the sync bot exited with {done.returncode}: {done.stderr.strip()[:1000]}")
+
+    def publish(self, base: str, package: str) -> None:
+        """Commits the package's index file, checks the commit against `base`
+        and pushes it. Raises Transient if anything fails."""
         try:
             run(["git", "add", "--", "github.com"])
             run(["git", "-c", "user.name=taro-index-sync",
                  "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-                 "commit", "-m", "sync: " + ", ".join(packages)])
-            check = run(["taro-index-sync", "check", "--index", ".", "--base", base], check=False)
-            if check.returncode != 0:
-                raise Transient("the index check failed: " + (check.stdout + check.stderr).strip())
-            push = run(["git", "push", "origin", "HEAD:main"], check=False)
-            if push.returncode != 0:
-                raise Transient("pushing the index failed: " + push.stderr.strip())
+                 "commit", "--quiet", "-m", f"sync: {package}"])
         except subprocess.CalledProcessError as error:
-            run(["git", "reset", "--hard", base], check=False)
-            raise Transient(f"committing the index failed: {error.stderr.strip()}") from error
-        except Transient:
-            run(["git", "reset", "--hard", base], check=False)
-            raise
+            raise Transient(f"committing the index failed: {error.stderr.strip()[:500]}") from error
+        check = run(["taro-index-sync", "check", "--index", ".", "--base", base], check=False)
+        if check.returncode != 0:
+            raise Transient("the index check failed: " + (check.stdout + check.stderr).strip()[:1000])
+        push = run(["git", "push", "--quiet", "origin", "HEAD:main"], check=False)
+        if push.returncode != 0:
+            raise Transient("pushing the index failed: " + push.stderr.strip()[:500])
 
     def comment(self, number: int, body: str) -> None:
-        run(["gh", "issue", "comment", str(number), "--body", body])
+        run(["gh", "issue", "comment", str(number), "--repo", self.repository, "--body", body])
 
     def close(self, number: int, body: str, completed: bool) -> None:
         reason = "completed" if completed else "not planned"
-        run(["gh", "issue", "close", str(number), "--comment", body, "--reason", reason])
-
-
-def quiet(message: str) -> str:
-    """Keeps text from tags and names from mentioning anyone."""
-    return message.replace("@", "@​")
+        run(["gh", "issue", "close", str(number), "--repo", self.repository,
+             "--comment", body, "--reason", reason])
 
 
 def body(headline: str, messages: list[str]) -> str:
-    lines = [headline] + [f"- {quiet(message)}" for message in messages]
-    return "\n".join(lines)
+    """A comment: the headline, then the bot's messages, which quote tags and
+    manifests, as plain text in a code block."""
+    shown = [message[:MAX_MESSAGE_CHARS] + ("..." if len(message) > MAX_MESSAGE_CHARS else "")
+             for message in messages[:MAX_MESSAGES]]
+    if len(messages) > MAX_MESSAGES:
+        shown.append(f"... and {len(messages) - MAX_MESSAGES} more")
+    if not shown:
+        return headline
+    text = "\n".join(f"- {message}" for message in shown)
+    longest = max((len(ticks) for ticks in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{headline}\n\n{fence}text\n{text}\n{fence}"
 
 
-def attempts(issue: dict) -> int:
+def attempts(github: GitHub, number: int) -> int:
+    """Transient attempts the bot has recorded on an issue. Only the bot's own
+    comments count, so nobody else can exhaust or reset them."""
     return sum(
-        1 for comment in issue.get("comments", [])
-        if MARKER in comment.get("body", "")
-        and (comment.get("author") or {}).get("login") == BOT_LOGIN
+        1 for comment in github.comments(number)
+        if MARKER in (comment.get("body") or "")
+        and (comment.get("user") or {}).get("login") == BOT_LOGIN
     )
 
 
-def drain(github: GitHub, errors: list[str] | None = None) -> dict[str, Result]:
-    """Syncs every requested package. Failures to comment on or close an
-    issue are appended to `errors`; that issue is resolved by the next drain."""
-    errors = [] if errors is None else errors
-    requests: dict[str, list[dict]] = {}
+def requests(github: GitHub, errors: list[str]) -> dict[str, list[int]]:
+    """Open sync requests by package, oldest first. Malformed ones are closed."""
+    found: dict[str, list[int]] = {}
     for issue in sorted(github.open_issues(), key=lambda issue: issue["number"]):
-        title = issue["title"].strip()
+        title = (issue.get("title") or "").strip()
         if not title.lower().startswith("sync:"):
             continue  # not a sync request; left for people
         match = TITLE.fullmatch(title)
@@ -153,44 +207,35 @@ def drain(github: GitHub, errors: list[str] | None = None) -> dict[str, Result]:
             except Exception as error:  # noqa: BLE001 - keep draining
                 errors.append(f"#{issue['number']}: {error}")
             continue
-        requests.setdefault(match[1], []).append(issue)
+        found.setdefault(match[1], []).append(issue["number"])
+    return found
 
-    base = github.head() if requests else ""
-    results: dict[str, Result] = {}
-    for package, issues in requests.items():
+
+def sync_one(github: GitHub, package: str) -> Result:
+    """Syncs and publishes one package. Anything unexpected is transient."""
+    try:
+        base = github.refresh()
         owner_repo = package.removeprefix("github.com/")
-        try:
-            repo = github.repo(owner_repo)
-            if repo is None:
-                results[package] = Result(
-                    "rejected", [f"github.com/{owner_repo} is not a public repository"])
-            else:
-                results[package] = github.sync(package, repo)
-        except Transient as error:
-            results[package] = Result("transient", [str(error)])
-
-    changed = [package for package, result in results.items() if result.outcome == "changed"]
-    if changed:
-        try:
-            github.publish(base, changed)
-        except Transient as error:
-            for package in changed:
-                results[package] = Result("transient", [str(error)])
-
-    for package, issues in requests.items():
-        result = results[package]
-        for issue in issues:
-            try:
-                resolve(github, package, result, issue)
-            except Exception as error:  # noqa: BLE001 - keep draining
-                errors.append(f"#{issue['number']}: {error}")
-    return results
+        repo = github.repo(owner_repo)
+        if repo is None:
+            return Result("rejected", [f"github.com/{owner_repo} is not a public repository"])
+        result = github.sync(package, repo)
+        if result.outcome != "changed":
+            return result
+        now = github.repo_by_id(repo.id)
+        if now is None or not same_name(now.full_name, repo.full_name):
+            raise Transient("the repository was renamed, replaced or made private during the sync")
+        github.publish(base, package)
+        return result
+    except Transient as error:
+        return Result("transient", [str(error)])
+    except Exception as error:  # noqa: BLE001 - one package never stops the drain
+        return Result("transient", [f"unexpected error: {type(error).__name__}: {error}"])
 
 
-def resolve(github: GitHub, package: str, result: Result, issue: dict) -> None:
-    number = issue["number"]
+def resolve(github: GitHub, package: str, result: Result, number: int) -> None:
     if result.outcome == "transient":
-        attempt = attempts(issue) + 1
+        attempt = attempts(github, number) + 1
         if attempt >= MAX_ATTEMPTS:
             github.close(number, body(
                 f"Gave up on `{package}` after {attempt} attempts:", result.messages),
@@ -198,7 +243,7 @@ def resolve(github: GitHub, package: str, result: Result, issue: dict) -> None:
         else:
             github.comment(number, MARKER + "\n" + body(
                 f"Could not sync `{package}` yet (attempt {attempt} of {MAX_ATTEMPTS}); "
-                "the next sync retries:", result.messages))
+                "a later sync retries:", result.messages))
     elif result.outcome == "changed":
         github.close(number, body(f"Synced `{package}`:", result.messages), completed=True)
     elif result.outcome == "noop":
@@ -209,9 +254,30 @@ def resolve(github: GitHub, package: str, result: Result, issue: dict) -> None:
                      completed=False)
 
 
+def drain(github: GitHub, errors: list[str], clock=time.monotonic) -> dict[str, Result]:
+    """Syncs requested packages until the budget runs out. Failures to comment
+    on or close an issue are appended to `errors`; the next drain resolves it."""
+    start = clock()
+    results: dict[str, Result] = {}
+    for package, numbers in requests(github, errors).items():
+        if clock() - start > BUDGET:
+            break  # left open, untouched, for the next drain
+        result = sync_one(github, package)
+        results[package] = result
+        for number in numbers:
+            try:
+                resolve(github, package, result, number)
+            except Exception as error:  # noqa: BLE001 - keep draining
+                errors.append(f"#{number}: {error}")
+    return results
+
+
 def main(github: GitHub) -> None:
     errors: list[str] = []
-    drain(github, errors)
+    try:
+        drain(github, errors)
+    except Exception as error:  # noqa: BLE001 - listing the issues failed
+        errors.append(f"draining failed: {error}")
     for error in errors:
         print(f"error: {error}", file=sys.stderr)
     sys.exit(1 if errors else 0)
