@@ -165,8 +165,19 @@ class GitHub:
             try:
                 done = run(args, check=False, timeout=min(GH_TIMEOUT, left))
             except subprocess.TimeoutExpired as error:
+                if left > GH_TIMEOUT:
+                    raise Transient(
+                        f"GitHub took longer than {GH_TIMEOUT} seconds to list a page of tags"
+                    ) from error
                 raise slow from error
             if done.returncode != 0:
+                # gh exits nonzero on GraphQL errors; the body says which.
+                try:
+                    errors = json.loads(done.stdout).get("errors")
+                except (ValueError, AttributeError):
+                    errors = None
+                if rate_limited(errors):
+                    raise RateLimited("GitHub's API rate limit ran out (the tag listing)")
                 raise failed(done, "the tag listing")
             if clock() > deadline:
                 raise slow
@@ -280,13 +291,19 @@ query($id: ID!, $endCursor: String) {
 """
 
 
+def rate_limited(errors) -> bool:
+    """Whether GraphQL `errors` include an exhausted rate limit."""
+    return isinstance(errors, list) and any(
+        isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors)
+
+
 def tag_page(page: dict, repo_id: int, tags: dict[str, str | None]) -> str | None:
     """Adds one page of the tag listing to `tags`; returns the cursor of
     the next page, if any. Anything unexpected is transient, so a
     partial listing never decides a yank."""
     errors = page.get("errors")
     if errors:
-        if any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors):
+        if rate_limited(errors):
             raise RateLimited("GitHub's API rate limit ran out (the tag listing)")
         raise Transient(f"GitHub's tag listing failed: {str(errors)[:200]}")
     node = (page.get("data") or {}).get("node") or {}

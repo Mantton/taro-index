@@ -226,6 +226,13 @@ class DrainTests(unittest.TestCase):
         with mock.patch.object(drain, "run", pages(*[str(i) for i in range(60)])):
             with self.assertRaises(Rejected):
                 github.tags(repo)
+        # A structured rate limit on a failed call is still a rate limit.
+        limited = json.dumps({"errors": [{"type": "RATE_LIMITED", "message": "x"}]})
+        with mock.patch.object(drain, "run", lambda args, check=True, **kwargs:
+                               subprocess.CompletedProcess(args, 1, limited, "gh: exit 1")):
+            with self.assertRaises(RateLimited):
+                github.tags(repo)
+
         # A page that arrives after the deadline is not used.
         ticks = iter([0, 0, drain.TAGS_TIME + 1])
         with mock.patch.object(drain, "run", pages(None)):
