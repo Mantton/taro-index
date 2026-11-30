@@ -54,7 +54,10 @@ class FakeGitHub(drain.GitHub):
         self.refreshes += 1
         return f"base{self.refreshes}"
 
-    def sync(self, package, repo):
+    def tags(self, repo):
+        return {"v1.0.0": "1" * 40}
+
+    def sync(self, package, repo, tags):
         self.synced.append(package)
         result = self.results.get(package, Result("noop", ["the index is up to date"]))
         if isinstance(result, Exception):
@@ -133,16 +136,39 @@ class DrainTests(unittest.TestCase):
         self.assertFalse(completed)
         self.assertIn("is not a public repository", body)
 
-    def test_blocks_apply_to_repositories_that_are_gone(self):
-        github = FakeGitHub(
-            [issue(1, "sync: github.com/acme/gone")], repos={"acme/gone": None},
-            blocks={"github.com/acme/gone": Result("changed", ["yanked 1.0.0: blocked"])},
-        )
-        run(github)
-        self.assertEqual(github.published, [("base1", "github.com/acme/gone")])
-        [(_, body, _)] = github.closed
+    def test_blocks_are_pushed_before_anything_upstream(self):
+        blocked = {"github.com/acme/gone": Result("changed", ["yanked 1.0.0: blocked"])}
+        gone = FakeGitHub([issue(1, "sync: github.com/acme/gone")], repos={"acme/gone": None},
+                          blocks=blocked)
+        run(gone)
+        self.assertEqual(gone.published, [("base1", "github.com/acme/gone")])
+        [(_, body, completed)] = gone.closed
+        self.assertFalse(completed)
         self.assertIn("is not a public repository", body)
         self.assertIn("yanked 1.0.0", body)
+
+        # An upstream failure afterwards still leaves the takedown pushed.
+        failing = FakeGitHub([issue(1, "sync: github.com/acme/gone")], blocks=blocked,
+                             results={"github.com/acme/gone": Transient("network down")})
+        run(failing)
+        self.assertEqual(failing.published, [("base1", "github.com/acme/gone")])
+        self.assertIn("network down", failing.comments_posted[0][1])
+
+    def test_block_list_faults_are_reported(self):
+        github = FakeGitHub([issue(1, "sync: github.com/acme/gone")], repos={"acme/gone": None},
+                            blocks={"github.com/acme/gone": Result(
+                                "rejected", ["blocked.txt:2: bad; a maintainer must repair"])})
+        run(github)
+        [(_, body, completed)] = github.closed
+        self.assertFalse(completed)
+        self.assertIn("blocked.txt:2", body)
+
+    def test_tags_are_peeled_to_commits(self):
+        commit = {"__typename": "Commit", "oid": "c" * 40}
+        self.assertEqual(drain.peel(commit), "c" * 40)
+        self.assertEqual(drain.peel({"__typename": "Tag", "oid": "t", "target": commit}), "c" * 40)
+        self.assertIsNone(drain.peel({"__typename": "Tree", "oid": "x"}))
+        self.assertIsNone(drain.peel({"__typename": "Tag", "oid": "t", "target": None}))
 
     def test_results_decided_against_a_stale_main_are_redone(self):
         github = FakeGitHub([issue(1, "sync: github.com/acme/a")], moves=1)

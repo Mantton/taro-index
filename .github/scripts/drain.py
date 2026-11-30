@@ -4,13 +4,18 @@
 Each `sync: github.com/<owner>/<repo>` issue names a package. Packages are
 handled one at a time, each from the current `origin/main`:
 
-1. Ask GitHub which repository the name resolves to (its ID and name).
-2. Run `taro-index-sync sync`, which decides everything about the package's
-   index file.
-3. Ask GitHub again, by ID, that the repository still has that name, so a
-   name reassigned during the sync cannot be credited to the checked ID.
-4. Commit, check the commit against the base, and push.
-5. Close the package's issues with the result.
+1. Apply and push the maintainers' blocks (`taro-index-sync block`), which
+   need nothing from the package's repository.
+2. Ask GitHub which repository the name resolves to (its ID and name), and
+   list its tags by that ID. Renaming a repository needs different
+   permissions from pushing tags to it, so the tags must come from the pinned
+   repository however the name resolves meanwhile.
+3. Run `taro-index-sync sync` with that listing; it decides everything about
+   the package's index file, fetching objects by name and checking each
+   against the listing.
+4. Ask GitHub again, by ID, that the repository still has that name.
+5. Commit, check the commit against the base, and push.
+6. Close the package's issues with the result.
 
 A failure worth retrying leaves the issue open with a marker comment, and a
 scheduled drain retries it, up to MAX_ATTEMPTS, so every issue ends closed.
@@ -58,6 +63,7 @@ class Transient(Exception):
 class Repo:
     id: int
     full_name: str
+    node_id: str = ""
 
 
 @dataclass
@@ -113,7 +119,27 @@ class GitHub:
         data = json.loads(done.stdout)
         if data.get("private") or data.get("visibility", "public") != "public":
             return None
-        return Repo(id=int(data["id"]), full_name=str(data["full_name"]))
+        return Repo(id=int(data["id"]), full_name=str(data["full_name"]),
+                    node_id=str(data.get("node_id", "")))
+
+    def tags(self, repo: Repo) -> dict[str, str]:
+        """The repository's tags, name to peeled commit, listed by its ID."""
+        if not repo.node_id:
+            raise Transient("GitHub did not give the repository's node ID")
+        done = run(["gh", "api", "graphql", "--paginate", "--slurp",
+                    "-f", f"query={TAGS_QUERY}", "-f", f"id={repo.node_id}"], check=False)
+        if done.returncode != 0:
+            raise Transient(f"GitHub did not list the tags: {done.stderr.strip()[:200]}")
+        tags: dict[str, str] = {}
+        for page in json.loads(done.stdout):
+            node = (page.get("data") or {}).get("node") or {}
+            if node.get("databaseId") != repo.id:
+                raise Transient("GitHub listed tags for a different repository")
+            for ref in node["refs"]["nodes"]:
+                commit = peel(ref.get("target"))
+                if commit:
+                    tags[ref["name"]] = commit
+        return tags
 
     def refresh(self) -> str:
         """Resets the checkout to the current `origin/main` and returns it."""
@@ -127,21 +153,27 @@ class GitHub:
         listed = run(["git", "ls-remote", "origin", "refs/heads/main"]).stdout.split()
         return not listed or listed[0] != base
 
-    def sync(self, package: str, repo: Repo) -> Result:
+    def sync(self, package: str, repo: Repo, tags: dict[str, str]) -> Result:
         return self.bot(["sync", "--index", ".", "--package", package,
-                         "--repo-id", str(repo.id), "--repo-name", repo.full_name])
+                         "--repo-id", str(repo.id), "--repo-name", repo.full_name,
+                         "--tags", "{scratch}/tags.json"],
+                        files={"tags.json": json.dumps(tags)})
 
     def block(self, package: str) -> Result:
         """Applies only the maintainers' blocks, for a repository that is gone."""
         return self.bot(["block", "--index", ".", "--package", package])
 
-    def bot(self, args: list[str]) -> Result:
+    def bot(self, args: list[str], files: dict[str, str] | None = None) -> Result:
         # No tokens, and a temporary directory of its own: a killed bot
         # cannot clean up its scratch repositories, so they go with it.
         scratch = tempfile.mkdtemp(prefix="taro-index-sync-", dir=os.environ.get("RUNNER_TEMP"))
         environment = {k: v for k, v in os.environ.items() if k in BOT_ENVIRONMENT}
         environment["TMPDIR"] = scratch
         try:
+            for name, text in (files or {}).items():
+                with open(os.path.join(scratch, name), "w", encoding="utf-8") as file:
+                    file.write(text)
+            args = [arg.replace("{scratch}", scratch) for arg in args]
             done = run(["taro-index-sync", *args], check=False, timeout=SYNC_TIMEOUT,
                        env=environment)
         except subprocess.TimeoutExpired as error:
@@ -179,6 +211,41 @@ class GitHub:
         reason = "completed" if completed else "not planned"
         run(["gh", "issue", "close", str(number), "--repo", self.repository,
              "--comment", body, "--reason", reason])
+
+
+TAGS_QUERY = """
+query($id: ID!, $endCursor: String) {
+  node(id: $id) {
+    ... on Repository {
+      databaseId
+      refs(refPrefix: "refs/tags/", first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          name
+          target {
+            __typename oid
+            ... on Tag { target { __typename oid
+              ... on Tag { target { __typename oid
+                ... on Tag { target { __typename oid } } } } } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def peel(target: dict | None) -> str | None:
+    """The commit a tag target finally names, or None (a tree, a blob, or
+    tags nested deeper than the query reads)."""
+    while target:
+        if target.get("__typename") == "Commit":
+            return str(target["oid"])
+        if target.get("__typename") != "Tag":
+            return None
+        target = target.get("target")
+    return None
 
 
 def body(headline: str, messages: list[str]) -> str:
@@ -236,8 +303,7 @@ def sync_one(github: GitHub, package: str) -> Result:
     """Syncs and publishes one package. Anything unexpected is transient."""
     try:
         for _ in range(3):
-            base = github.refresh()
-            result = sync_at(github, package, base)
+            result, base = sync_at(github, package)
             # A result that changed nothing was decided against `base`; if
             # main moved meanwhile (say, a maintainer repair), decide again.
             if result.outcome == "changed" or not github.main_moved(base):
@@ -249,25 +315,41 @@ def sync_one(github: GitHub, package: str) -> Result:
         return Result("transient", [f"unexpected error: {type(error).__name__}: {error}"])
 
 
-def sync_at(github: GitHub, package: str, base: str) -> Result:
+def sync_at(github: GitHub, package: str) -> tuple[Result, str]:
+    """One attempt from a fresh `origin/main`: the result and its base."""
+    base = github.refresh()
+    # Maintainer blocks first: they need nothing upstream, so no failure
+    # there can hold up a takedown.
+    blocks = github.block(package)
+    if blocks.outcome == "rejected":
+        return blocks, base
+    blocked: list[str] = []
+    if blocks.outcome == "changed":
+        github.publish(base, package)
+        blocked = blocks.messages
+        base = github.refresh()
+
+    def with_blocks(result: Result) -> Result:
+        if not blocked:
+            return result
+        # The takedown was published whatever happens to the request itself.
+        outcome = "changed" if result.outcome == "noop" else result.outcome
+        return Result(outcome, [*blocked, *result.messages])
+
     owner_repo = package.removeprefix("github.com/")
     repo = github.repo(owner_repo)
     if repo is None:
-        reason = f"github.com/{owner_repo} is not a public repository"
-        # The maintainers' blocks still apply to what is already indexed.
-        blocks = github.block(package)
-        if blocks.outcome == "changed":
-            github.publish(base, package)
-            return Result("changed", [reason, *blocks.messages])
-        return Result("rejected", [reason])
-    result = github.sync(package, repo)
+        return with_blocks(Result(
+            "rejected", [f"github.com/{owner_repo} is not a public repository"])), base
+    tags = github.tags(repo)
+    result = github.sync(package, repo, tags)
     if result.outcome != "changed":
-        return result
+        return with_blocks(result), base
     now = github.repo_by_id(repo.id)
     if now is None or not same_name(now.full_name, repo.full_name):
         raise Transient("the repository was renamed, replaced or made private during the sync")
     github.publish(base, package)
-    return result
+    return with_blocks(result), base
 
 
 def resolve(github: GitHub, package: str, result: Result, number: int) -> None:
