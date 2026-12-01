@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  TARO_REV: fcc12025efbe5d6ce85cdbdbd904be230b99d120
+  TARO_REV: a021fed3954256a68aafd9b51b17ea336248c47a
   RUST_TOOLCHAIN: nightly-2026-07-27
 
 jobs:
